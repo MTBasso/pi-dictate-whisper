@@ -22,18 +22,35 @@
  *
  * Requires:
  *   - sox installed (`brew install sox` — provides the `rec` command)
- *   - DEEPGRAM_API_KEY environment variable set
+ *   - the local whisper venv at ~/.local/share/pi-dictate-whisper/.venv
+ *     (run ./setup.sh once; the transcriber ships in ./bin)
  *
- * Streaming model: audio is sent to Deepgram while you talk; the server
- * transcribes in real time and emits per-utterance "final" results. We
- * collect those finals and inject the concatenated text on stop. No
- * partials are shown in the editor (cosmetic-only), so quality is good
- * and the editor never shows revisable text.
+ * LOCAL PATCH (not upstream amosblomqvist/pi-dictate, applied directly to
+ * this installed package checkout -- see ~/.pi/agent/README.md's Memory
+ * section for the convention): the original streamed raw PCM to Deepgram's
+ * websocket API in real time, showing partial/final transcripts as you
+ * talked. This fork instead accumulates PCM in memory while recording and,
+ * on stop, writes it to a temp WAV and runs it through a local
+ * faster-whisper model on CPU (./bin/pi-dictate-whisper.py) --
+ * batch-mode, not streaming: there is a short delay after you stop talking
+ * instead of live partials, in exchange for zero cloud dependency and zero
+ * GPU contention with llama-router's resident model (CPU, not CUDA, is the
+ * deliberate choice here). Tune via PI_DICTATE_WHISPER_MODEL (default
+ * "base") and PI_DICTATE_WHISPER_THREADS (default 6, matching physical
+ * cores) in the environment. This edit lives in a package-managed git
+ * checkout and will be lost on the next `pi update --extensions` /
+ * reconciliation of this package unless re-applied or upstreamed; see
+ * ~/.pi/agent/patches/pi-dictate-local-whisper.patch.
  */
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, isKeyRelease, isKeyRepeat } from "@earendil-works/pi-tui";
-import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { spawn, execFile, type ChildProcessByStdio } from "node:child_process";
 import type { Readable } from "node:stream";
 import { appendFileSync } from "node:fs";
 
@@ -48,24 +65,70 @@ const dbg = (msg: string) => {
   } catch {}
 };
 
-// Deepgram streaming endpoint. Tuning notes:
-//   model=nova-3        — flagship, sub-300ms latency, best accuracy
-//   encoding=linear16   — raw 16-bit PCM (what sox/rec gives us with -e signed-integer -b 16)
-//   sample_rate=16000   — 16kHz mono is the standard low-bandwidth STT format
-//   interim_results=false — we only want finals, never partials
-//   smart_format=true   — formats numbers, dates, currencies nicely
-//   punctuate=true      — adds commas/periods/question marks
-//   endpointing=300     — 300ms of silence ends an utterance (faster finals)
-const DG_URL =
-  "wss://api.deepgram.com/v1/listen" +
-  "?model=nova-3" +
-  "&encoding=linear16" +
-  "&sample_rate=16000" +
-  "&channels=1" +
-  "&interim_results=false" +
-  "&smart_format=true" +
-  "&punctuate=true" +
-  "&endpointing=300";
+// Local transcription backend (see the LOCAL PATCH note at the top of this file).
+const WHISPER_VENV_PYTHON = join(
+  process.env.HOME ?? "",
+  ".local",
+  "share",
+  "pi-dictate-whisper",
+  ".venv",
+  "bin",
+  "python",
+);
+const WHISPER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "bin", "pi-dictate-whisper.py");
+const TRANSCRIBE_TIMEOUT_MS = 30_000;
+
+/** Write a minimal 44-byte PCM WAV header for 16kHz/16-bit/mono audio. */
+function wavHeader(dataLength: number): Buffer {
+  const buf = Buffer.alloc(44);
+  const sampleRate = 16000;
+  const bitsPerSample = 16;
+  const channels = 1;
+  const byteRate = sampleRate * channels * (bitsPerSample / 8);
+  const blockAlign = channels * (bitsPerSample / 8);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataLength, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16); // fmt chunk size
+  buf.writeUInt16LE(1, 20); // PCM
+  buf.writeUInt16LE(channels, 22);
+  buf.writeUInt32LE(sampleRate, 24);
+  buf.writeUInt32LE(byteRate, 28);
+  buf.writeUInt16LE(blockAlign, 32);
+  buf.writeUInt16LE(bitsPerSample, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataLength, 40);
+  return buf;
+}
+
+/** Run the recorded PCM through the local whisper venv; resolves to the transcript (possibly empty). */
+function transcribeLocally(pcm: Buffer): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-dictate-"));
+    const wavPath = join(dir, `${randomUUID()}.wav`);
+    try {
+      writeFileSync(wavPath, Buffer.concat([wavHeader(pcm.length), pcm]));
+    } catch (e: any) {
+      rmSync(dir, { recursive: true, force: true });
+      reject(e);
+      return;
+    }
+    execFile(
+      WHISPER_VENV_PYTHON,
+      [WHISPER_SCRIPT, wavPath],
+      { timeout: TRANSCRIBE_TIMEOUT_MS },
+      (err, stdout, stderr) => {
+        rmSync(dir, { recursive: true, force: true });
+        if (err) {
+          reject(new Error(stderr?.trim() || err.message));
+          return;
+        }
+        resolve(stdout.trim());
+      },
+    );
+  });
+}
 
 type State = "idle" | "recording" | "stopping";
 
@@ -131,7 +194,7 @@ function rmsToBlock(rms: number): string {
 export default function (pi: ExtensionAPI) {
   let state: State = "idle";
   let rec: ChildProcessByStdio<null, Readable, Readable> | null = null;
-  let ws: WebSocket | null = null;
+  let pcmChunks: Buffer[] = [];
   let finals: string[] = [];
   let activeCtx: ExtensionContext | null = null;
   let flushed = false;
@@ -284,14 +347,7 @@ export default function (pi: ExtensionAPI) {
       } catch {}
       rec = null;
     }
-    if (ws) {
-      try {
-        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
-          ws.close();
-        }
-      } catch {}
-      ws = null;
-    }
+    pcmChunks = [];
     finals = [];
     state = "idle";
     setStatus(undefined);
@@ -301,14 +357,9 @@ export default function (pi: ExtensionAPI) {
   };
 
   const startDictation = (ctx: ExtensionContext) => {
-    const apiKey = process.env.DEEPGRAM_API_KEY;
-    if (!apiKey) {
-      ctx.ui.notify("DEEPGRAM_API_KEY not set in environment", "error");
-      return;
-    }
-
     activeCtx = ctx;
     finals = [];
+    pcmChunks = [];
     flushed = false;
     cancelled = false;
     state = "recording";
@@ -361,77 +412,21 @@ export default function (pi: ExtensionAPI) {
       }
     });
 
-    // Open Deepgram WebSocket. Auth via subprotocol (portable across Node native
-    // WebSocket and browsers): `new WebSocket(url, ["token", API_KEY])`.
-    try {
-      ws = new WebSocket(DG_URL, ["token", apiKey]);
-    } catch (e: any) {
-      ctx.ui.notify(`Deepgram WS failed: ${e.message}`, "error");
-      cleanup();
-      return;
-    }
-
-    ws.addEventListener("open", () => {
-      if (myGeneration !== generation) {
-        dbg(`ws open (stale gen ${myGeneration}, current ${generation}) — ignored`);
-        return;
-      }
-      dbg(`ws open (gen ${myGeneration})`);
-      if (!rec || !ws) return;
-      rec.stdout.on("data", (chunk: Buffer) => {
-        // Track loudness for the meter (just the latest chunk's RMS — the meter
-        // tick samples this), then forward to Deepgram.
-        currentLevel = rmsFromPcm16(chunk);
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(chunk);
-        }
-      });
-    });
-
-    ws.addEventListener("message", (ev) => {
-      if (myGeneration !== generation) return;
-      try {
-        const msg = JSON.parse(ev.data as string);
-        if (msg.type === "Results" && msg.is_final) {
-          const t = msg.channel?.alternatives?.[0]?.transcript;
-          if (t) finals.push(t);
-        }
-        // We could also handle msg.type === "Metadata" (sent after CloseStream
-        // finishes draining), but ws.close handles the same flush path.
-      } catch {
-        // ignore non-JSON frames
-      }
-    });
-
-    ws.addEventListener("error", () => {
-      if (myGeneration !== generation) {
-        dbg(`ws error (stale gen ${myGeneration}, current ${generation}) — ignored`);
-        return;
-      }
-      dbg(`ws error (gen ${myGeneration})`);
-      if (activeCtx) activeCtx.ui.notify("Deepgram WebSocket error", "error");
-      cleanup();
-    });
-
-    ws.addEventListener("close", (ev) => {
-      if (myGeneration !== generation) {
-        dbg(`ws close (stale gen ${myGeneration}, current ${generation}, code ${ev.code}) — ignored`);
-        return;
-      }
-      dbg(`ws close (gen ${myGeneration}, code ${ev.code})`);
-      // Server-initiated close (or our own close in cleanup): finalize.
-      if (state === "recording" || state === "stopping") {
-        cleanup();
-      }
+    // Accumulate PCM locally instead of streaming it anywhere. Transcription
+    // happens once, in stopDictation, after recording stops.
+    rec.stdout.on("data", (chunk: Buffer) => {
+      currentLevel = rmsFromPcm16(chunk);
+      pcmChunks.push(chunk);
     });
   };
 
-  /** Stop dictation, finalize transcript, append to editor. */
+  /** Stop dictation, transcribe locally, finalize transcript, append to editor. */
   const stopDictation = () => {
     if (state !== "recording") return;
     state = "stopping";
     stopMeter();
-    startSpinner("finalizing…");
+    startSpinner("transcribing…");
+    const myGeneration = generation; // capture before any async gap
 
     // Stop the mic first so no more audio enqueues.
     if (rec) {
@@ -440,21 +435,24 @@ export default function (pi: ExtensionAPI) {
       } catch {}
     }
 
-    // Tell Deepgram we're done; it will flush remaining finals then close.
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(JSON.stringify({ type: "CloseStream" }));
-      } catch {
-        cleanup();
-        return;
-      }
-      // Safety net: if Deepgram never closes the socket, force cleanup after 3s.
-      stopTimeout = setTimeout(() => {
-        if (state === "stopping") cleanup();
-      }, 3000);
-    } else {
+    const pcm = Buffer.concat(pcmChunks);
+    pcmChunks = [];
+    if (pcm.length === 0) {
       cleanup();
+      return;
     }
+
+    transcribeLocally(pcm)
+      .then((text) => {
+        if (myGeneration !== generation) return; // superseded by a newer/cancelled session
+        if (text) finals.push(text);
+        cleanup();
+      })
+      .catch((err: any) => {
+        if (myGeneration !== generation) return;
+        if (activeCtx) activeCtx.ui.notify(`Local transcription failed: ${err.message}`, "error");
+        cleanup();
+      });
   };
 
   /** Cancel dictation: discard any collected transcript and tear everything down immediately. */
@@ -478,7 +476,7 @@ export default function (pi: ExtensionAPI) {
     } else if (state === "recording") {
       stopDictation();
     }
-    // Ignore presses during the "stopping" state — Deepgram is finalizing.
+    // Ignore presses during the "stopping" state — local transcription is running.
   };
 
   // Global input listener: catches alt+m/alt+n before ANY focused component,
@@ -489,10 +487,8 @@ export default function (pi: ExtensionAPI) {
     // listeners run BEFORE the TUI's release filter (that filter only guards
     // dispatch to the focused component). matchesKey also ignores the Kitty
     // event type. Without this guard a single physical alt+m press toggles
-    // TWICE: press starts dictation, release instantly stops it and closes
-    // the WebSocket mid-handshake — which then surfaces as
-    // "Deepgram WebSocket error" (and its stale error event can kill the NEXT
-    // session). Filter to press events only.
+    // TWICE: press starts dictation, release instantly stops it and kicks off
+    // local transcription on a near-empty recording. Filter to press events only.
     if (isKeyRelease(data) || isKeyRepeat(data)) return undefined;
     if (matchesKey(data, Key.alt("m"))) {
       dbg(`alt+m (data=${JSON.stringify(data)}) state=${state}`);
@@ -525,7 +521,7 @@ export default function (pi: ExtensionAPI) {
   // the main editor is focused, but that's precisely the legacy path. When
   // the listener IS installed it consumes the key first, so no double-fire.
   pi.registerShortcut(Key.alt("m"), {
-    description: "Toggle voice dictation (Deepgram)",
+    description: "Toggle voice dictation (local whisper)",
     handler: async (ctx) => {
       toggleDictation(ctx);
     },

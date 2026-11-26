@@ -1,36 +1,20 @@
-# dictate
+# pi-dictate-whisper
 
-Minimal voice dictation for pi. No floating bubbles, no menu bar app, no notifications.
+Voice dictation for pi, transcribed locally with faster-whisper on CPU. No cloud, no API key, no GPU contention with a resident local LLM.
 
-- **Toggle:** `alt+m` (press to start, press again to stop) — works **anywhere in pi**, not just the main chat input: quiz popups, `ask_user_question`, `ctx.ui.editor()`/`input()` dialogs, selectors. The key is intercepted at the TUI input layer, before whatever component has focus.
-- **Cancel:** `alt+n` (discard the in-flight transcript; safe to press anytime, no-op when no dictation is in flight)
-- **Where text goes:** to whatever input field is focused **when you stop** (never replaces, always appends):
-  - Main chat editor or any `ctx.ui.editor()`/`input()` popup → appended directly.
-  - Opaque dialogs (quiz / ask_user_question selects) → typed in as keystrokes. Their internal focus is invisible to the extension, so **Tab into the note/Other field first** — that's where the text will land.
-  - Nothing text-capable focused → transcript is copied to the clipboard (via `pbcopy`, so macOS-only) and a notification says so. A finished dictation is never lost.
-- **Start guard:** if no input field is focused when you press `alt+m`, dictation doesn't start and a notification explains why.
-- **Live feedback:** while recording, the status row shows a red `●` plus a real-time mic-level meter (`● ▂▅▇ listening…`) — instant confirmation your mic is live. On stop it flips to a `finalizing…` spinner.
-- **Backend:** Deepgram Nova-3 streaming
-- **What's "real-time":** audio is transcribed *while you talk*; the finalized text is inserted in one shot when you stop. Stop-to-display latency is typically ~300-500ms.
+Fork of [amosblomqvist/pi-dictate](https://github.com/amosblomqvist/pi-dictate) (MIT). The Deepgram streaming backend is replaced by batch transcription: audio is buffered while you talk and transcribed when you stop, so there is a short delay after stopping instead of live partials.
 
-[![dictate demo](assets/dictate.png)](https://www.youtube.com/watch?v=gYxZt9Qe0fk)
+- **Toggle:** `alt+m` (start/stop), works anywhere in pi. **Cancel:** `alt+n`.
+- **Where text goes:** appended to the focused input; with nothing focused it goes to the clipboard (`pbcopy`, macOS only for now).
+- **Tuning:** `PI_DICTATE_WHISPER_MODEL` (default `base`), `PI_DICTATE_WHISPER_THREADS` (default 6).
 
 ## Install
 
 ```bash
-pi install git:github.com/amosblomqvist/pi-dictate
+pi install https://github.com/MTBasso/pi-dictate-whisper
+~/.pi/agent/git/github.com/MTBasso/pi-dictate-whisper/setup.sh   # venv with faster-whisper
+sudo pacman -S sox                                               # provides `rec`
 ```
-
-Or manually: copy `index.ts` to `~/.pi/agent/extensions/dictate/index.ts`.
-
-## One-time setup
-
-```bash
-brew install sox                              # provides `rec` for audio capture
-export DEEPGRAM_API_KEY=dg_xxxxxxxxxxxxxxxx   # add to ~/.zshrc or ~/.bashrc
-```
-
-Sign up at https://console.deepgram.com — $200 free credit, no card. The Nova-3 streaming rate is ~$0.0077/min (~$0.46/hr).
 
 ## Usage
 

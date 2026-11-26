@@ -1,9 +1,8 @@
 {
-  "name": "pi-extension-dictate",
-  "private": true,
-  "version": "0.1.0",
+  "name": "pi-dictate-whisper",
+  "version": "1.0.0",
   "type": "module",
-  "description": "Minimal voice dictation for pi (Deepgram Nova-3 streaming)",
+  "description": "Minimal voice dictation for pi (local faster-whisper, CPU batch mode)",
   "license": "MIT",
   "keywords": ["pi-package"],
   "pi": {
